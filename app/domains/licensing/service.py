@@ -1259,7 +1259,7 @@ class CommercialAndLicensingService:
                 detail="Device not registered.",
             )
 
-        payload_dict = req.canonical_request.model_dump()
+        payload_dict = req.canonical_request.model_dump(exclude_unset=True)
 
         # 1. Cryptographic Authentication: Verify terminal's Ed25519 signature over canonical request
         try:

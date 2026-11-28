@@ -110,6 +110,9 @@ class HeartbeatPayload(BaseModel):
     sequence: int = Field(..., ge=1, description="Monotonically increasing request sequence number")
     timestamp: int = Field(..., description="Unix epoch timestamp in seconds")
     application_id: Optional[str] = None
+    installation_id: Optional[str] = None
+    credential_id: Optional[str] = None
+    producer_epoch: Optional[int] = None
 
 
 class MachineHeartbeatRequest(BaseModel):
