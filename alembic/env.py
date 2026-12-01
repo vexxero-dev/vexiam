@@ -19,8 +19,9 @@ import app.domains.subscriptions.models
 # access to the values within the .ini file in use.
 config = context.config
 
-# Dynamically set sqlalchemy.url from Pydantic settings if not already provided
-if not config.get_main_option("sqlalchemy.url"):
+# Dynamically set sqlalchemy.url from Pydantic settings when unset or still using alembic.ini placeholder
+existing_url = config.get_main_option("sqlalchemy.url")
+if not existing_url or existing_url.startswith("driver://"):
     config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
 
 # Interpret the config file for Python logging.
