@@ -1383,11 +1383,11 @@ class CommercialAndLicensingService:
                     and_(
                         LocationApplication.location_id == device.location_id,
                         LocationApplication.application_id == app.id,
-                        LocationApplication.status == LocationApplicationStatus.ACTIVE,
                     )
                 )
                 res_loc_app = await db.execute(stmt_loc_app)
-                if not res_loc_app.scalar_one_or_none():
+                loc_app = res_loc_app.scalar_one_or_none()
+                if loc_app and loc_app.status != LocationApplicationStatus.ACTIVE:
                     await db.commit()
                     return {
                         "device_id": device.id,
