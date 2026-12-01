@@ -243,6 +243,8 @@ class DeviceHeartbeatResponse(BaseModel):
     installation_id: Optional[uuid.UUID] = None
     producer_epoch: Optional[int] = None
     installation_status: Optional[str] = None
+    last_sequence: Optional[int] = None
+    next_expected_sequence: Optional[int] = None
     message: str
     license: Optional["LicenseResponse"] = None
 

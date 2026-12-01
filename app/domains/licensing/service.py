@@ -1301,6 +1301,11 @@ class CommercialAndLicensingService:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Replay attack detected: sequence {seq} must be greater than last sequence {device.last_sequence}.",
+                headers={
+                    "X-IAM-Error-Code": "SEQUENCE_OUT_OF_SYNC",
+                    "X-IAM-Last-Sequence": str(device.last_sequence),
+                    "X-IAM-Next-Sequence": str(device.last_sequence + 1),
+                },
             )
         device.last_sequence = seq
 
@@ -1314,6 +1319,8 @@ class CommercialAndLicensingService:
                 "is_valid": False,
                 "sync_entitled": False,
                 "sync_enabled": False,
+                "last_sequence": device.last_sequence,
+                "next_expected_sequence": device.last_sequence + 1,
                 "message": "Device registration has been revoked by an administrator.",
                 "license": None,
             }
@@ -1510,6 +1517,8 @@ class CommercialAndLicensingService:
                 "sync_enabled": sync_enabled,
                 "menu_mode": device.menu_mode,
                 "effective_menu_mode": effective_menu_mode,
+                "last_sequence": device.last_sequence,
+                "next_expected_sequence": device.last_sequence + 1,
                 "message": "License renewed and active.",
                 "license": target_license,
             }
@@ -1528,6 +1537,8 @@ class CommercialAndLicensingService:
             "sync_enabled": sync_enabled,
             "menu_mode": device.menu_mode,
             "effective_menu_mode": effective_menu_mode,
+            "last_sequence": device.last_sequence,
+            "next_expected_sequence": device.last_sequence + 1,
             "message": "Heartbeat recorded.",
             "license": None,
         }
