@@ -3,7 +3,8 @@ from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.config import settings
-from app.core.dependencies import security
+from app.core.dependencies import security, get_current_user
+from app.domains.identity.models import User
 from app.domains.identity.schemas import (
     UserRegisterRequest,
     UserResponse,
@@ -13,6 +14,9 @@ from app.domains.identity.schemas import (
     LogoutRequest,
     VerifyEmailRequest,
     ResendVerificationRequest,
+    ForgotPasswordRequest,
+    ResetPasswordRequest,
+    ChangePasswordRequest,
 )
 from app.domains.identity.service import IdentityService
 
@@ -109,3 +113,48 @@ async def resend_verification(
 ):
     await IdentityService.resend_verification(db, req.email)
     return {"message": "If the email is unverified, a new link has been sent."}
+
+
+@router.post(
+    "/forgot-password",
+    status_code=status.HTTP_200_OK,
+    summary="Request a password reset email with a single-use signed link",
+)
+async def forgot_password(
+    req: ForgotPasswordRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    await IdentityService.request_password_reset(db, req.email)
+    return {"message": "If an account with that email exists, a password reset link has been sent."}
+
+
+@router.post(
+    "/reset-password",
+    status_code=status.HTTP_200_OK,
+    summary="Reset password using a valid single-use reset token",
+)
+async def reset_password(
+    req: ResetPasswordRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    await IdentityService.reset_password(db, req.token, req.new_password)
+    return {"message": "Password has been reset successfully. You can now sign in with your new password."}
+
+
+@router.post(
+    "/change-password",
+    status_code=status.HTTP_200_OK,
+    summary="Change password for the currently authenticated user",
+)
+async def change_password(
+    req: ChangePasswordRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await IdentityService.change_password(
+        db,
+        current_user.id,
+        req.current_password,
+        req.new_password,
+    )
+    return {"message": "Password updated successfully."}

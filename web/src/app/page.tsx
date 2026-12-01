@@ -61,11 +61,13 @@ export default function VexIAMApp() {
 
   // Auth states
   const [isLoginMode, setIsLoginMode] = useState(true);
+  const [isForgotPasswordMode, setIsForgotPasswordMode] = useState(false);
   const [authEmail, setAuthEmail] = useState("");
   const [authPassword, setAuthPassword] = useState("");
   const [authFirstName, setAuthFirstName] = useState("");
   const [authLastName, setAuthLastName] = useState("");
   const [authError, setAuthError] = useState("");
+  const [authSuccess, setAuthSuccess] = useState("");
   const [authLoading, setAuthLoading] = useState(false);
 
   // Organizations
@@ -301,10 +303,19 @@ export default function VexIAMApp() {
   const handleAuth = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError("");
+    setAuthSuccess("");
     setAuthLoading(true);
 
     try {
-      if (isLoginMode) {
+      if (isForgotPasswordMode) {
+        const res = await api.post("/auth/forgot-password", {
+          email: authEmail,
+        });
+        setAuthSuccess(
+          res.data?.message ||
+            "If an account with that email exists, a password reset link has been sent."
+        );
+      } else if (isLoginMode) {
         const res = await api.post("/auth/login", {
           email: authEmail,
           password: authPassword,
@@ -400,30 +411,46 @@ export default function VexIAMApp() {
             </div>
           </div>
 
-          <div className="flex border-b border-slate-800 mb-6">
-            <button
-              onClick={() => {
-                setIsLoginMode(true);
-                setAuthError("");
-              }}
-              className={`flex-1 pb-3 text-sm font-semibold transition-colors ${
-                isLoginMode ? "border-b-2 border-indigo-500 text-indigo-400" : "text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              Sign In
-            </button>
-            <button
-              onClick={() => {
-                setIsLoginMode(false);
-                setAuthError("");
-              }}
-              className={`flex-1 pb-3 text-sm font-semibold transition-colors ${
-                !isLoginMode ? "border-b-2 border-indigo-500 text-indigo-400" : "text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              Register Account
-            </button>
-          </div>
+          {!isForgotPasswordMode && (
+            <div className="flex border-b border-slate-800 mb-6">
+              <button
+                onClick={() => {
+                  setIsLoginMode(true);
+                  setAuthError("");
+                  setAuthSuccess("");
+                }}
+                className={`flex-1 pb-3 text-sm font-semibold transition-colors ${
+                  isLoginMode ? "border-b-2 border-indigo-500 text-indigo-400" : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                Sign In
+              </button>
+              <button
+                onClick={() => {
+                  setIsLoginMode(false);
+                  setAuthError("");
+                  setAuthSuccess("");
+                }}
+                className={`flex-1 pb-3 text-sm font-semibold transition-colors ${
+                  !isLoginMode ? "border-b-2 border-indigo-500 text-indigo-400" : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                Register Account
+              </button>
+            </div>
+          )}
+
+          {isForgotPasswordMode && (
+            <div className="mb-5 pb-4 border-b border-slate-800">
+              <h2 className="text-base font-bold text-white flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-indigo-400" />
+                <span>Reset Your Password</span>
+              </h2>
+              <p className="text-xs text-slate-400 mt-1">
+                Enter your global VEX email address and we&apos;ll send you a single-use password reset link.
+              </p>
+            </div>
+          )}
 
           {authError && (
             <div className="mb-4 p-3 bg-rose-500/10 border border-rose-500/20 rounded-xl flex items-center text-sm text-rose-400">
@@ -432,8 +459,15 @@ export default function VexIAMApp() {
             </div>
           )}
 
+          {authSuccess && (
+            <div className="mb-4 p-3 bg-emerald-500/10 border border-emerald-500/20 rounded-xl flex items-center text-sm text-emerald-400">
+              <CheckCircle2 className="w-4 h-4 mr-2 flex-shrink-0" />
+              <span>{authSuccess}</span>
+            </div>
+          )}
+
           <form onSubmit={handleAuth} className="space-y-4">
-            {!isLoginMode && (
+            {!isLoginMode && !isForgotPasswordMode && (
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-400 mb-1">First Name</label>
@@ -472,26 +506,68 @@ export default function VexIAMApp() {
               />
             </div>
 
-            <div>
-              <label className="block text-xs font-medium text-slate-400 mb-1">Password</label>
-              <input
-                type="password"
-                required
-                value={authPassword}
-                onChange={(e) => setAuthPassword(e.target.value)}
-                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"
-                placeholder="••••••••"
-              />
-            </div>
+            {!isForgotPasswordMode && (
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-medium text-slate-400">Password</label>
+                  {isLoginMode && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsForgotPasswordMode(true);
+                        setAuthError("");
+                        setAuthSuccess("");
+                      }}
+                      className="text-xs font-medium text-indigo-400 hover:text-indigo-300 transition"
+                    >
+                      Forgot password?
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="password"
+                  required
+                  value={authPassword}
+                  onChange={(e) => setAuthPassword(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"
+                  placeholder="••••••••"
+                />
+              </div>
+            )}
 
             <button
               type="submit"
               disabled={authLoading}
               className="w-full bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium py-2.5 rounded-xl text-sm transition flex items-center justify-center space-x-2 shadow-lg shadow-indigo-600/30"
             >
-              <span>{authLoading ? "Authenticating..." : isLoginMode ? "Sign In" : "Create Business Account"}</span>
+              <span>
+                {authLoading
+                  ? isForgotPasswordMode
+                    ? "Sending Reset Link..."
+                    : "Authenticating..."
+                  : isForgotPasswordMode
+                    ? "Send Password Reset Link"
+                    : isLoginMode
+                      ? "Sign In"
+                      : "Create Business Account"}
+              </span>
               <ArrowRight className="w-4 h-4" />
             </button>
+
+            {isForgotPasswordMode && (
+              <button
+                type="button"
+                onClick={() => {
+                  setIsForgotPasswordMode(false);
+                  setIsLoginMode(true);
+                  setAuthError("");
+                  setAuthSuccess("");
+                }}
+                className="w-full text-xs text-slate-400 hover:text-slate-200 transition pt-1"
+              >
+                Back to Sign In
+              </button>
+            )}
           </form>
         </div>
       </div>

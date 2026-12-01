@@ -55,6 +55,7 @@ class Settings(BaseSettings):
     JWT_ISSUER: str = "https://iam.vexxero.com"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24  # 24 hours
     REFRESH_TOKEN_EXPIRE_DAYS: int = 30
+    PASSWORD_RESET_TOKEN_EXPIRE_MINUTES: int = 60
     ALGORITHM: str = "EdDSA"
     JWT_PRIVATE_KEY_PEM: Optional[str] = None
     

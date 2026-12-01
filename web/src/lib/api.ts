@@ -34,7 +34,12 @@ api.interceptors.response.use(
     if (typeof window !== "undefined" && error.response?.status === 401) {
       const url = error.config?.url || "";
       // Ignore auth endpoints themselves (e.g., failed login attempt)
-      if (!url.includes("/auth/login") && !url.includes("/auth/register")) {
+      if (
+        !url.includes("/auth/login") &&
+        !url.includes("/auth/register") &&
+        !url.includes("/auth/forgot-password") &&
+        !url.includes("/auth/reset-password")
+      ) {
         localStorage.removeItem("vex_token");
         localStorage.removeItem("vex_user");
         window.dispatchEvent(new Event("vex_auth_expired"));

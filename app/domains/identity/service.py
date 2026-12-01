@@ -1,4 +1,5 @@
 import uuid
+from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
@@ -11,11 +12,12 @@ from app.core.security import (
     create_access_token,
     create_refresh_token,
     create_email_verification_token,
+    create_password_reset_token,
     decode_token,
 )
-from app.core.mailer import send_verification_email
+from app.core.mailer import send_verification_email, send_password_reset_email
 from app.core.config import settings
-from app.core.redis import denylist_token, is_token_denylisted
+from app.core.redis import denylist_token, is_token_denylisted, RedisUnavailableError
 
 
 class IdentityService:
@@ -234,3 +236,140 @@ class IdentityService:
                     await denylist_token(ref_jti, expire_seconds=86400 * settings.REFRESH_TOKEN_EXPIRE_DAYS)
             except Exception:
                 pass
+
+    @staticmethod
+    async def request_password_reset(db: AsyncSession, email: str) -> bool:
+        """
+        Generates a single-use password reset token and emails it if the account exists and is eligible.
+        Always returns True to avoid leaking account existence.
+        """
+        stmt = (
+            select(User)
+            .options(selectinload(User.profile), selectinload(User.credentials))
+            .where(User.email == email.lower())
+        )
+        result = await db.execute(stmt)
+        user = result.scalar_one_or_none()
+
+        if (
+            not user
+            or not user.credentials
+            or user.status in (UserStatus.SUSPENDED, UserStatus.DELETED)
+        ):
+            return True
+
+        reset_token = create_password_reset_token(str(user.id), user.email)
+        first_name = user.profile.first_name if user.profile else None
+        send_password_reset_email(user.email, reset_token, first_name)
+        return True
+
+    @staticmethod
+    async def reset_password(db: AsyncSession, token: str, new_password: str) -> None:
+        """
+        Validates a single-use password reset token, updates the user's password hash,
+        and revokes the reset token's JTI to prevent replay.
+        """
+        try:
+            payload = decode_token(token)
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Password reset link is invalid or has expired.",
+            )
+
+        if payload.get("type") != "password_reset":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid password reset token type.",
+            )
+
+        jti = payload.get("jti")
+        try:
+            if jti and await is_token_denylisted(jti):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Password reset link has already been used.",
+                )
+        except RedisUnavailableError:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Distributed token revocation service is unavailable; failing closed.",
+            )
+
+        try:
+            user_id = uuid.UUID(payload.get("sub"))
+        except (ValueError, TypeError):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid user subject in password reset token.",
+            )
+
+        stmt = (
+            select(User)
+            .options(selectinload(User.credentials))
+            .where(User.id == user_id)
+        )
+        result = await db.execute(stmt)
+        user = result.scalar_one_or_none()
+
+        if (
+            not user
+            or not user.credentials
+            or user.status in (UserStatus.SUSPENDED, UserStatus.DELETED)
+            or payload.get("email") != user.email
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Password reset link is invalid or account is unavailable.",
+            )
+
+        user.credentials.password_hash = hash_password(new_password)
+        user.credentials.updated_at = datetime.now(timezone.utc)
+        await db.commit()
+
+        if jti:
+            try:
+                await denylist_token(
+                    jti,
+                    expire_seconds=settings.PASSWORD_RESET_TOKEN_EXPIRE_MINUTES * 60,
+                )
+            except RedisUnavailableError:
+                pass
+
+    @staticmethod
+    async def change_password(
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        current_password: str,
+        new_password: str,
+    ) -> None:
+        """Updates an authenticated user's password after verifying their current password."""
+        stmt = (
+            select(User)
+            .options(selectinload(User.credentials))
+            .where(User.id == user_id)
+        )
+        result = await db.execute(stmt)
+        user = result.scalar_one_or_none()
+
+        if not user or not user.credentials:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="User credentials not found.",
+            )
+
+        if not verify_password(current_password, user.credentials.password_hash):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Current password is incorrect.",
+            )
+
+        if current_password == new_password:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="New password must be different from your current password.",
+            )
+
+        user.credentials.password_hash = hash_password(new_password)
+        user.credentials.updated_at = datetime.now(timezone.utc)
+        await db.commit()

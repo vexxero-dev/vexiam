@@ -179,6 +179,27 @@ def create_email_verification_token(user_id: str, email: str) -> str:
     return jwt.encode(payload, get_private_key_pem(), algorithm=settings.ALGORITHM)
 
 
+def create_password_reset_token(user_id: str, email: str) -> str:
+    """Generates a single-use signed Ed25519 token for password reset."""
+    now = datetime.now(timezone.utc)
+    expire = now + timedelta(minutes=settings.PASSWORD_RESET_TOKEN_EXPIRE_MINUTES)
+    payload = {
+        "sub": user_id,
+        "email": email,
+        "type": "password_reset",
+        "jti": str(uuid.uuid4()),
+        "iat": int(now.timestamp()),
+        "exp": int(expire.timestamp()),
+        "iss": settings.JWT_ISSUER,
+    }
+    return jwt.encode(
+        payload,
+        get_private_key_pem(),
+        algorithm=settings.ALGORITHM,
+        headers={"kid": DEFAULT_KEY_ID},
+    )
+
+
 def decode_token(token: str) -> Dict[str, Any]:
     return jwt.decode(
         token,
