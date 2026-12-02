@@ -354,30 +354,36 @@ async def device_heartbeat(
 
 @router.post(
     "/devices/{device_id}/installations/register",
-    summary="Register terminal installation and allocate producer epoch",
+    summary="Register terminal installation and allocate producer epoch (authenticated)",
 )
 async def register_terminal_installation(
     device_id: uuid.UUID,
     req: dict,
+    current_user: User = Depends(require_verified_user),
     db: AsyncSession = Depends(get_db),
 ):
     from app.domains.licensing.schemas import InstallationRegisterRequest
     parsed = InstallationRegisterRequest.model_validate(req)
-    return await CommercialAndLicensingService.register_installation(db, device_id, parsed)
+    return await CommercialAndLicensingService.register_installation(
+        db, device_id, parsed, actor_user_id=current_user.id
+    )
 
 
 @router.post(
     "/devices/{device_id}/installations/recover",
-    summary="Recover terminal with new installation_id and fence previous installations",
+    summary="Recover terminal with new installation_id and fence previous installations (authenticated)",
 )
 async def recover_terminal_installation(
     device_id: uuid.UUID,
     req: dict,
+    current_user: User = Depends(require_verified_user),
     db: AsyncSession = Depends(get_db),
 ):
     from app.domains.licensing.schemas import InstallationRecoveryRequest
     parsed = InstallationRecoveryRequest.model_validate(req)
-    return await CommercialAndLicensingService.recover_installation(db, device_id, parsed)
+    return await CommercialAndLicensingService.recover_installation(
+        db, device_id, parsed, actor_user_id=current_user.id
+    )
 
 
 # Internal Device Verification for VEX Ecosystem Gateways (e.g. VEXPOSCLOUD)
@@ -388,13 +394,13 @@ async def recover_terminal_installation(
 )
 async def internal_verify_device(
     organization_id: uuid.UUID = Query(..., description="Organization / tenant identifier"),
-    terminal_identifier: str = Query(..., description="Hardware fingerprint or device UUID"),
+    terminal_identifier: str = Query(..., description="Logical terminal ID, hardware fingerprint, or device UUID"),
     _admin: bool = Depends(require_platform_admin),
     db: AsyncSession = Depends(get_db),
 ):
     """
     Direct Policy Decision Point query for downstream gateways (like Cloud Sync).
-    Allows authentication lookup by hardware fingerprint or device UUID without duplicate registration.
+    Allows authentication lookup by logical terminal_id, hardware fingerprint, or device UUID without duplicate registration.
     """
     # Try parsing terminal_identifier as UUID if possible
     terminal_uuid = None
@@ -403,7 +409,10 @@ async def internal_verify_device(
     except (ValueError, TypeError):
         pass
 
-    conditions = [Device.fingerprint == terminal_identifier]
+    conditions = [
+        Device.terminal_id == terminal_identifier,
+        Device.fingerprint == terminal_identifier,
+    ]
     if terminal_uuid is not None:
         conditions.append(Device.id == terminal_uuid)
 
@@ -433,7 +442,12 @@ async def internal_verify_device(
 
     effective_mode = CommercialAndLicensingService.resolve_effective_terminal_mode(device, loc)
 
-    from app.domains.licensing.models import DeviceCredential, CredentialStatus
+    from app.domains.licensing.models import (
+        DeviceCredential,
+        CredentialStatus,
+        TerminalInstallation,
+        InstallationStatus,
+    )
     active_cred = (
         await db.execute(
             select(DeviceCredential).where(
@@ -442,6 +456,22 @@ async def internal_verify_device(
             )
         )
     ).scalar_one_or_none()
+
+    active_inst = (
+        await db.execute(
+            select(TerminalInstallation)
+            .where(
+                TerminalInstallation.device_id == device.id,
+                TerminalInstallation.status == InstallationStatus.ACTIVE,
+            )
+            .order_by(TerminalInstallation.current_epoch.desc())
+        )
+    ).scalars().first()
+
+    # P0.8: Monotonic identity_revision increments whenever credential_version or active_producer_epoch advances
+    cred_ver = active_cred.credential_version if active_cred else 1
+    inst_epoch = active_inst.current_epoch if active_inst else 0
+    identity_revision = int(cred_ver) * 1000 + int(inst_epoch)
 
     return DeviceInternalVerificationResponse(
         device_id=device.id,
@@ -452,9 +482,13 @@ async def internal_verify_device(
         name=device.name,
         public_key=active_cred.public_key if active_cred else device.public_key,
         credential_id=active_cred.id if active_cred else None,
-        credential_version=active_cred.credential_version if active_cred else 1,
+        credential_version=cred_ver,
         key_fingerprint=active_cred.key_fingerprint if active_cred else None,
         credential_status=active_cred.status.value if active_cred else "ACTIVE",
+        active_installation_id=active_inst.installation_id if active_inst else None,
+        active_producer_epoch=active_inst.current_epoch if active_inst else None,
+        identity_revision=identity_revision,
+        mirror_lease_seconds=300,
         status=device.status,
         is_valid=(device.status == DeviceStatus.ACTIVE),
         sync_entitled=is_sync_entitled,

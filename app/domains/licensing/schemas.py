@@ -123,6 +123,7 @@ class MachineHeartbeatRequest(BaseModel):
 class DeviceRegisterRequest(BaseModel):
     organization_id: uuid.UUID
     location_id: Optional[uuid.UUID] = Field(None, description="Optional location scope")
+    terminal_id: Optional[str] = Field(None, min_length=4, max_length=128, description="Optional decoupled logical terminal identifier")
     name: str = Field(..., min_length=2, max_length=100)
     fingerprint: str = Field(..., min_length=8, max_length=128)
     public_key: str = Field(..., min_length=10, description="Device's Ed25519 public key (Base64)")
@@ -253,12 +254,20 @@ class InstallationRegisterRequest(BaseModel):
     installation_id: uuid.UUID
     database_id: Optional[uuid.UUID] = None
     credential_id: Optional[uuid.UUID] = None
+    challenge_id: Optional[str] = None
+    signature_b64: Optional[str] = None
+    operation_id: Optional[str] = Field(None, max_length=64)
+    replace_active: bool = False
+    reason: str = Field(default="INSTALLATION_REGISTRATION", max_length=256)
 
 
 class InstallationRecoveryRequest(BaseModel):
     new_installation_id: uuid.UUID
     database_id: Optional[uuid.UUID] = None
     credential_id: Optional[uuid.UUID] = None
+    challenge_id: Optional[str] = None
+    signature_b64: Optional[str] = None
+    operation_id: Optional[str] = Field(None, max_length=64)
     reason: str = Field(default="INSTALLATION_RECOVERY", max_length=256)
 
 
@@ -269,6 +278,8 @@ class InstallationRegisterResponse(BaseModel):
     producer_epoch: int
     status: str
     fenced_previous_count: int = 0
+    operation_id: Optional[str] = None
+    recovery_state: str = "COMPLETED"
 
 
 class DeviceInternalVerificationResponse(BaseModel):
@@ -285,6 +296,10 @@ class DeviceInternalVerificationResponse(BaseModel):
     credential_version: Optional[int] = None
     key_fingerprint: Optional[str] = None
     credential_status: Optional[str] = None
+    active_installation_id: Optional[uuid.UUID] = None
+    active_producer_epoch: Optional[int] = None
+    identity_revision: int = 1
+    mirror_lease_seconds: int = 300
     status: DeviceStatus
     is_valid: bool
     sync_entitled: bool = True

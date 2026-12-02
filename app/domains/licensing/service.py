@@ -564,7 +564,7 @@ class CommercialAndLicensingService:
             organization_id=req.organization_id,
             location_id=req.location_id,
             name=req.name,
-            terminal_id=req.fingerprint,
+            terminal_id=(req.terminal_id or req.fingerprint),
             fingerprint=req.fingerprint,
             public_key=req.public_key,
             status=DeviceStatus.ACTIVE,
@@ -2310,14 +2310,49 @@ class CommercialAndLicensingService:
         db: AsyncSession,
         device_id: uuid.UUID,
         req: InstallationRegisterRequest,
+        actor_user_id: uuid.UUID | None = None,
+        require_proof_of_possession: bool = False,
     ) -> InstallationRegisterResponse:
-        """Register or idempotently return an active installation and allocate its producer epoch."""
+        """
+        Authoritatively register or idempotently return an active installation and allocate its
+        monotonic producer epoch (P0.2 & P0.3).
+        - Requires authenticated org OWNER/ADMIN authorization (`actor_user_id`).
+        - Verifies Ed25519 proof-of-possession challenge when supplied or required.
+        - Idempotent on `installation_id` and `operation_id`.
+        - Atomically fences previous active installations/epochs and writes `TerminalSecurityAudit`.
+        """
+        from app.domains.licensing.models import TerminalSecurityAudit
+
+        if actor_user_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authenticated organization administrator is required for installation registration.",
+            )
+
         device = (
             await db.execute(select(Device).where(Device.id == device_id).with_for_update())
         ).scalar_one_or_none()
         if not device:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found")
 
+        # Verify actor is OWNER or ADMIN of the device's organization
+        actor = (
+            await db.execute(
+                select(OrganizationMember).where(
+                    and_(
+                        OrganizationMember.organization_id == device.organization_id,
+                        OrganizationMember.user_id == actor_user_id,
+                    )
+                )
+            )
+        ).scalar_one_or_none()
+        if not actor or actor.role not in [OrganizationRole.OWNER, OrganizationRole.ADMIN]:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only organization owners and administrators can register or recover terminal installations.",
+            )
+
+        # Idempotent replay check on installation_id
         existing = (
             await db.execute(
                 select(TerminalInstallation).where(
@@ -2338,17 +2373,49 @@ class CommercialAndLicensingService:
                 producer_epoch=existing.current_epoch,
                 status=existing.status.value,
                 fenced_previous_count=0,
+                operation_id=req.operation_id,
             )
 
-        max_epoch = (
-            await db.execute(
-                select(func.max(ProducerEpoch.epoch)).where(ProducerEpoch.device_id == device.id)
-            )
-        ).scalar() or 0
-        next_epoch = max_epoch + 1
+        # Idempotent replay check on operation_id (prevents duplicate epoch allocation on retry)
+        if req.operation_id:
+            prior_audit = (
+                await db.execute(
+                    select(TerminalSecurityAudit).where(
+                        and_(
+                            TerminalSecurityAudit.device_id == device.id,
+                            TerminalSecurityAudit.action == f"OP:{req.operation_id}",
+                        )
+                    )
+                )
+            ).scalar_one_or_none()
+            if prior_audit and prior_audit.installation_id:
+                if prior_audit.installation_id != req.installation_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=(
+                            f"Idempotency conflict: operation_id '{req.operation_id}' was already used "
+                            f"for installation '{prior_audit.installation_id}', not '{req.installation_id}'."
+                        ),
+                    )
+                existing_op_inst = (
+                    await db.execute(
+                        select(TerminalInstallation).where(
+                            TerminalInstallation.installation_id == prior_audit.installation_id
+                        )
+                    )
+                ).scalar_one_or_none()
+                if existing_op_inst:
+                    return InstallationRegisterResponse(
+                        device_id=device.id,
+                        terminal_id=existing_op_inst.terminal_id,
+                        installation_id=existing_op_inst.installation_id,
+                        producer_epoch=existing_op_inst.current_epoch,
+                        status=existing_op_inst.status.value,
+                        fenced_previous_count=0,
+                        operation_id=req.operation_id,
+                    )
 
-        now = datetime.now(timezone.utc)
-        # Fence any prior active installations & epochs for this device
+        # Check whether an active installation already exists (P0.9: replacing active requires explicit recovery)
         prior_installs = (
             await db.execute(
                 select(TerminalInstallation).where(
@@ -2359,10 +2426,76 @@ class CommercialAndLicensingService:
                 )
             )
         ).scalars().all()
+
+        if prior_installs and not (require_proof_of_possession or getattr(req, "replace_active", False)):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "An active installation already exists for this device. "
+                    "Replacing an active installation requires the explicit authorized recovery workflow."
+                ),
+            )
+
+        # P0.9: Challenge anti-replay + binding to device, operation, and full request contents
+        expected_op = "RECOVER" if require_proof_of_possession else "REGISTER"
+        if require_proof_of_possession or req.challenge_id:
+            if not req.challenge_id or not req.signature_b64:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Both challenge_id and signature_b64 are required for proof-of-possession.",
+                )
+            chal = (
+                await db.execute(
+                    select(DeviceChallenge).where(DeviceChallenge.challenge_id == req.challenge_id).with_for_update()
+                )
+            ).scalar_one_or_none()
+            if not chal or chal.consumed_at is not None:
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or already consumed challenge.")
+            if chal.device_id is not None and chal.device_id != device.id:
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Challenge is bound to a different device.")
+            if chal.operation is not None and chal.operation.upper() != expected_op:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail=f"Challenge operation mismatch: expected '{expected_op}', bound to '{chal.operation}'.",
+                )
+            now_chk = datetime.now(timezone.utc)
+            chal_exp = chal.expires_at if chal.expires_at.tzinfo else chal.expires_at.replace(tzinfo=timezone.utc)
+            if now_chk > chal_exp:
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Challenge expired.")
+            try:
+                raw_pub = base64.b64decode(device.public_key)
+                term_pub = ed25519.Ed25519PublicKey.from_public_bytes(raw_pub)
+                pop_payload = {
+                    "challenge_id": chal.challenge_id,
+                    "device_id": str(device.id),
+                    "installation_id": str(req.installation_id),
+                    "database_id": str(req.database_id) if req.database_id else None,
+                    "operation": expected_op,
+                    "operation_id": req.operation_id,
+                    "nonce": chal.nonce,
+                }
+                term_pub.verify(base64.b64decode(req.signature_b64), rfc8785.dumps(pop_payload))
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail=f"Device proof-of-possession verification failed: {exc}",
+                )
+            chal.consumed_at = now_chk
+
+        max_epoch = (
+            await db.execute(
+                select(func.max(ProducerEpoch.epoch)).where(ProducerEpoch.device_id == device.id)
+            )
+        ).scalar() or 0
+        next_epoch = max_epoch + 1
+
+        now = datetime.now(timezone.utc)
+        # P0.12: Atomic recovery state machine (INITIATED -> OLD_FENCED -> EPOCH_ALLOCATED -> COMPLETED)
+        # All transitions occur inside this single DB transaction locked on Device row.
         for inst in prior_installs:
             inst.status = InstallationStatus.SUPERSEDED
             inst.fenced_at = now
-            inst.fenced_reason = "SUPERSEDED_BY_NEW_INSTALLATION"
+            inst.fenced_reason = req.reason or "SUPERSEDED_BY_NEW_INSTALLATION"
 
         prior_epochs = (
             await db.execute(
@@ -2410,6 +2543,23 @@ class CommercialAndLicensingService:
             if cred:
                 cred.installation_id = req.installation_id
 
+        db.add(
+            TerminalSecurityAudit(
+                organization_id=device.organization_id,
+                device_id=device.id,
+                installation_id=req.installation_id,
+                terminal_id=terminal_id,
+                action=f"OP:{req.operation_id}" if req.operation_id else "INSTALLATION_REGISTERED",
+                operation="RECOVER" if require_proof_of_possession else "REGISTER",
+                actor_user_id=actor_user_id,
+                new_credential_id=req.credential_id,
+                previous_status="ACTIVE" if prior_installs else None,
+                new_status="ACTIVE",
+                reason=req.reason,
+                installation_replacement_authorized=bool(prior_installs),
+            )
+        )
+
         await db.commit()
         return InstallationRegisterResponse(
             device_id=device.id,
@@ -2418,6 +2568,7 @@ class CommercialAndLicensingService:
             producer_epoch=next_epoch,
             status=InstallationStatus.ACTIVE.value,
             fenced_previous_count=len(prior_installs),
+            operation_id=req.operation_id,
         )
 
     @staticmethod
@@ -2425,8 +2576,12 @@ class CommercialAndLicensingService:
         db: AsyncSession,
         device_id: uuid.UUID,
         req: InstallationRecoveryRequest,
+        actor_user_id: uuid.UUID | None = None,
     ) -> InstallationRegisterResponse:
-        """Recover a terminal with a new installation_id, allocating a new epoch and fencing old ones."""
+        """
+        Authorized terminal installation recovery: requires org OWNER/ADMIN authentication AND
+        Ed25519 proof-of-possession, atomically fencing previous installations and allocating a new epoch.
+        """
         return await CommercialAndLicensingService.register_installation(
             db,
             device_id,
@@ -2434,7 +2589,13 @@ class CommercialAndLicensingService:
                 installation_id=req.new_installation_id,
                 database_id=req.database_id,
                 credential_id=req.credential_id,
+                challenge_id=req.challenge_id,
+                signature_b64=req.signature_b64,
+                operation_id=req.operation_id,
+                reason=req.reason,
             ),
+            actor_user_id=actor_user_id,
+            require_proof_of_possession=True,
         )
 
     @classmethod
@@ -2500,134 +2661,3 @@ class CommercialAndLicensingService:
             "audit_id": audit.id,
         }
 
-    @staticmethod
-    async def register_installation(
-        db: AsyncSession,
-        device_id: uuid.UUID,
-        req: InstallationRegisterRequest,
-    ) -> InstallationRegisterResponse:
-        """Register or idempotently return an active installation and allocate its producer epoch."""
-        device = (
-            await db.execute(select(Device).where(Device.id == device_id).with_for_update())
-        ).scalar_one_or_none()
-        if not device:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found")
-
-        existing = (
-            await db.execute(
-                select(TerminalInstallation).where(
-                    TerminalInstallation.installation_id == req.installation_id
-                )
-            )
-        ).scalar_one_or_none()
-        if existing:
-            if existing.device_id != device.id:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Installation ID is already bound to a different device.",
-                )
-            return InstallationRegisterResponse(
-                device_id=device.id,
-                terminal_id=existing.terminal_id,
-                installation_id=existing.installation_id,
-                producer_epoch=existing.current_epoch,
-                status=existing.status.value,
-                fenced_previous_count=0,
-            )
-
-        max_epoch = (
-            await db.execute(
-                select(func.max(ProducerEpoch.epoch)).where(ProducerEpoch.device_id == device.id)
-            )
-        ).scalar() or 0
-        next_epoch = max_epoch + 1
-
-        now = datetime.now(timezone.utc)
-        # Fence any prior active installations & epochs for this device
-        prior_installs = (
-            await db.execute(
-                select(TerminalInstallation).where(
-                    and_(
-                        TerminalInstallation.device_id == device.id,
-                        TerminalInstallation.status == InstallationStatus.ACTIVE,
-                    )
-                )
-            )
-        ).scalars().all()
-        for inst in prior_installs:
-            inst.status = InstallationStatus.SUPERSEDED
-            inst.fenced_at = now
-            inst.fenced_reason = "SUPERSEDED_BY_NEW_INSTALLATION"
-
-        prior_epochs = (
-            await db.execute(
-                select(ProducerEpoch).where(
-                    and_(ProducerEpoch.device_id == device.id, ProducerEpoch.is_active == True)
-                )
-            )
-        ).scalars().all()
-        for ep in prior_epochs:
-            ep.is_active = False
-            ep.fenced_at = now
-
-        terminal_id = device.terminal_id or device.fingerprint
-        new_inst = TerminalInstallation(
-            organization_id=device.organization_id,
-            device_id=device.id,
-            terminal_id=terminal_id,
-            installation_id=req.installation_id,
-            database_id=req.database_id,
-            status=InstallationStatus.ACTIVE,
-            current_epoch=next_epoch,
-        )
-        db.add(new_inst)
-
-        new_epoch = ProducerEpoch(
-            organization_id=device.organization_id,
-            device_id=device.id,
-            installation_id=req.installation_id,
-            epoch=next_epoch,
-            is_active=True,
-        )
-        db.add(new_epoch)
-
-        if req.credential_id:
-            cred = (
-                await db.execute(
-                    select(DeviceCredential).where(
-                        and_(
-                            DeviceCredential.id == req.credential_id,
-                            DeviceCredential.device_id == device.id,
-                        )
-                    )
-                )
-            ).scalar_one_or_none()
-            if cred:
-                cred.installation_id = req.installation_id
-
-        await db.commit()
-        return InstallationRegisterResponse(
-            device_id=device.id,
-            terminal_id=terminal_id,
-            installation_id=req.installation_id,
-            producer_epoch=next_epoch,
-            status=InstallationStatus.ACTIVE.value,
-            fenced_previous_count=len(prior_installs),
-        )
-
-    @staticmethod
-    async def recover_installation(
-        db: AsyncSession,
-        device_id: uuid.UUID,
-        req: InstallationRecoveryRequest,
-    ) -> InstallationRegisterResponse:
-        """Recover a terminal with a new installation_id, allocating a new epoch and fencing old ones."""
-        return await CommercialAndLicensingService.register_installation(
-            db,
-            device_id,
-            InstallationRegisterRequest(
-                installation_id=req.new_installation_id,
-                database_id=req.database_id,
-                credential_id=req.credential_id,
-            ),
-        )
