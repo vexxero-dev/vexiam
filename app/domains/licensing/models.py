@@ -68,7 +68,7 @@ class Device(Base):
     )
     name: Mapped[str] = mapped_column(String(100), nullable=False)  # e.g., "Terminal 01 - Cashier Counter"
     terminal_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)  # Canonical logical terminal ID
-    fingerprint: Mapped[str] = mapped_column(String(128), nullable=False)  # Hardware machine-id/hash
+    fingerprint: Mapped[str] = mapped_column(String(128), nullable=False)  # Device key-derived identifier
     public_key: Mapped[str] = mapped_column(Text, nullable=False)  # Device's Ed25519 public key (Base64)
     status: Mapped[DeviceStatus] = mapped_column(
         SQLEnum(DeviceStatus, native_enum=False), default=DeviceStatus.ACTIVE, nullable=False
@@ -236,6 +236,7 @@ class TerminalSecurityAudit(Base):
     previous_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
     new_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
     reason: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    operation_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     installation_replacement_authorized: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
@@ -265,6 +266,7 @@ class DeviceLicense(Base):
     )
     signed_payload: Mapped[str] = mapped_column(Text, nullable=False)
     signature: Mapped[str] = mapped_column(Text, nullable=False)  # VEX IAM Ed25519 Signature
+    lease_sequence: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     status: Mapped[LicenseStatus] = mapped_column(
         SQLEnum(LicenseStatus, native_enum=False), default=LicenseStatus.ACTIVE, nullable=False
     )

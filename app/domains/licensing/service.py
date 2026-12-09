@@ -6,7 +6,7 @@ import rfc8785
 from datetime import datetime, timezone, timedelta
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, and_, func
+from sqlalchemy import select, and_, or_, func
 from sqlalchemy.orm import selectinload
 from fastapi import HTTPException, status
 from app.domains.subscriptions.models import Plan, Subscription, OwnerType, SubscriptionStatus
@@ -529,15 +529,15 @@ class CommercialAndLicensingService:
                     detail="Hardware fingerprint does not match the submitted public key.",
                 )
 
-        # Check fingerprint uniqueness within org
+        # Check fingerprint uniqueness within org (1 active installation = 1 registration = 1 seat)
         stmt_dev = select(Device).where(
             and_(
                 Device.organization_id == req.organization_id,
                 Device.fingerprint == req.fingerprint,
             )
         )
-        res_dev = await db.execute(stmt_dev)
-        existing_device = res_dev.scalar_one_or_none()
+        existing_device = (await db.execute(stmt_dev)).scalar_one_or_none()
+
         if existing_device:
             try:
                 existing_raw_pub = base64.b64decode(existing_device.public_key)
@@ -550,7 +550,14 @@ class CommercialAndLicensingService:
                     status_code=status.HTTP_409_CONFLICT,
                     detail="Device identity conflict: terminal fingerprint is already registered with a different public key.",
                 )
-            # Idempotent re-registration with identical public key
+
+            if existing_device.status in (DeviceStatus.REVOKED, DeviceStatus.DECOMMISSIONED):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Revoked or decommissioned device cannot be reactivated via registration.",
+                )
+
+            # Idempotent re-registration with identical public key on an active/pending device
             existing_device.name = req.name
             existing_device.status = DeviceStatus.ACTIVE
             existing_device.last_heartbeat_at = datetime.now(timezone.utc)
@@ -709,6 +716,7 @@ class CommercialAndLicensingService:
 
         # Check active subscriptions and calculate total device seat quota across plans
         # Concurrency protection: lock rows for update and sort by earliest expiration first (FIFO)
+        now_check = datetime.now(timezone.utc)
         stmt_subs = (
             select(Subscription)
             .join(Plan, Subscription.plan_id == Plan.id)
@@ -717,6 +725,7 @@ class CommercialAndLicensingService:
                     Subscription.organization_id == device.organization_id,
                     Plan.application_id == app.id,
                     Subscription.status == SubscriptionStatus.ACTIVE,
+                    or_(Subscription.expires_at.is_(None), Subscription.expires_at > now_check),
                 )
             )
             .options(selectinload(Subscription.plan))
@@ -784,6 +793,11 @@ class CommercialAndLicensingService:
                     # Keep under current if within total pool or fallback to primary
                     assigned_subscription = active_subs[0]
         else:
+            if getattr(req, "is_recovery", False):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Cannot restore a revoked or expired license during terminal recovery.",
+                )
             # New activation: Total seat quota check
             current_active_licenses = sum(allocation_map.values())
             # Fallback if unallocated legacy licenses exist
@@ -843,15 +857,24 @@ class CommercialAndLicensingService:
         if getattr(device, "sync_enabled", False) and loc_sync_allowed:
             device_entitlements.append("pos.sync")
 
+        next_lease_seq = ((existing_license.lease_sequence or 0) + 1) if existing_license else 1
+        import hashlib as _hashlib
+        dev_pub_hash = _hashlib.sha256(base64.b64decode(device.public_key.strip())).hexdigest()
+
         payload = OfflineLicensePayload(
             license_id=license_id,
+            lease_id=str(uuid.uuid4()),
             device_id=str(device.id),
+            terminal_id=device.terminal_id or device.fingerprint,
             installation_id=req.installation_id,
+            device_public_key_hash=dev_pub_hash,
             organization_id=str(device.organization_id),
+            subscription_id=str(assigned_subscription.id),
             organization_name=org_name,
             application_code=app.code,
             product_name=app.name,
             fingerprint=device.fingerprint,
+            lease_sequence=next_lease_seq,
             issued_at=int(now.timestamp()),
             expires_at=int(expires_at.timestamp()),
             offline_grace_until=int(expires_at.timestamp()),
@@ -869,6 +892,7 @@ class CommercialAndLicensingService:
         if existing_license:
             existing_license.signed_payload = payload_json
             existing_license.signature = signature_b64
+            existing_license.lease_sequence = next_lease_seq
             existing_license.expires_at = expires_at
             existing_license.issued_at = now
             if installation_record:
@@ -902,6 +926,7 @@ class CommercialAndLicensingService:
                 current_subscription_id=assigned_subscription.id,
                 signed_payload=payload_json,
                 signature=signature_b64,
+                lease_sequence=next_lease_seq,
                 status=LicenseStatus.ACTIVE,
                 expires_at=expires_at,
                 issued_at=now,
@@ -958,7 +983,25 @@ class CommercialAndLicensingService:
             )
 
         # Mark device revoked
+        from app.domains.licensing.models import CredentialStatus, TerminalSecurityAudit
+        now_revoke = datetime.now(timezone.utc)
+        prev_status = device.status.value
         device.status = DeviceStatus.REVOKED
+
+        # Revoke active cryptographic credentials atomically
+        res_creds = await db.execute(
+            select(DeviceCredential).where(
+                and_(
+                    DeviceCredential.device_id == device.id,
+                    DeviceCredential.status == CredentialStatus.ACTIVE,
+                )
+            )
+        )
+        revoked_cred_id = None
+        for cred in res_creds.scalars().all():
+            cred.status = CredentialStatus.REVOKED
+            cred.revoked_at = now_revoke
+            revoked_cred_id = cred.id
 
         # Mark all active device licenses revoked to release seat quota
         stmt_lics = (
@@ -972,14 +1015,32 @@ class CommercialAndLicensingService:
             )
         )
         res_lics = await db.execute(stmt_lics)
-        now_revoke = datetime.now(timezone.utc)
         for lic in res_lics.scalars().all():
             lic.status = LicenseStatus.REVOKED
+            lic.revoked_at = now_revoke
             for alloc in lic.allocations:
                 if alloc.allocation_status == AllocationStatus.ACTIVE:
                     alloc.allocation_status = AllocationStatus.RELEASED
                     alloc.released_at = now_revoke
                     alloc.release_reason = AllocationReleaseReason.DEVICE_REVOKED
+
+        db.add(
+            TerminalSecurityAudit(
+                organization_id=device.organization_id,
+                device_id=device.id,
+                terminal_id=device.terminal_id or device.fingerprint,
+                action="DEVICE_REVOKE",
+                operation="REVOKE",
+                actor_user_id=actor_user_id,
+                previous_credential_id=revoked_cred_id,
+                new_credential_id=None,
+                previous_status=prev_status,
+                new_status=device.status.value,
+                reason="ADMIN_REVOKE",
+                installation_replacement_authorized=False,
+                created_at=now_revoke,
+            )
+        )
 
         await db.commit()
         await db.refresh(device)
@@ -1262,6 +1323,16 @@ class CommercialAndLicensingService:
         payload_dict = req.canonical_request.model_dump(exclude_unset=True)
 
         # 1. Cryptographic Authentication: Verify terminal's Ed25519 signature over canonical request
+        from app.domains.licensing.models import CredentialStatus
+        cred_rows = (
+            await db.execute(select(DeviceCredential).where(DeviceCredential.device_id == device.id))
+        ).scalars().all()
+        if cred_rows and not any(c.status == CredentialStatus.ACTIVE for c in cred_rows):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Device credential has been revoked.",
+            )
+
         try:
             raw_pub = base64.b64decode(device.public_key)
             term_pub = ed25519.Ed25519PublicKey.from_public_bytes(raw_pub)
@@ -1433,7 +1504,7 @@ class CommercialAndLicensingService:
                     "license": None,
                 }
 
-            # Check organization subscription
+            # Check organization subscription (must be ACTIVE and not expired)
             stmt_sub = (
                 select(Subscription)
                 .join(Plan, Subscription.plan_id == Plan.id)
@@ -1442,6 +1513,7 @@ class CommercialAndLicensingService:
                         Subscription.organization_id == device.organization_id,
                         Plan.application_id == app.id,
                         Subscription.status == SubscriptionStatus.ACTIVE,
+                        or_(Subscription.expires_at.is_(None), Subscription.expires_at > now),
                     )
                 )
             )
@@ -1472,16 +1544,26 @@ class CommercialAndLicensingService:
             if sync_enabled and loc_sync_allowed:
                 device_entitlements.append("pos.sync")
 
+            next_lease_seq = (target_license.lease_sequence or 0) + 1
+            import hashlib as _hashlib
+            dev_pub_hash = _hashlib.sha256(base64.b64decode(device.public_key.strip())).hexdigest()
             payload = OfflineLicensePayload(
                 license_id=str(target_license.id),
+                lease_id=str(uuid.uuid4()),
                 device_id=str(device.id),
+                terminal_id=device.terminal_id or device.fingerprint,
+                installation_id=payload_dict.get("installation_id"),
+                device_public_key_hash=dev_pub_hash,
                 organization_id=str(device.organization_id),
+                subscription_id=str(sub.id),
                 organization_name=org_name,
                 application_code=app.code if app else "VEX-POS",
                 product_name=app.name if app else None,
                 fingerprint=device.fingerprint,
+                lease_sequence=next_lease_seq,
                 issued_at=int(now.timestamp()),
                 expires_at=int(new_expires_at.timestamp()),
+                offline_grace_until=int(new_expires_at.timestamp()),
                 grace_period_days=settings.OFFLINE_GRACE_PERIOD_DAYS,
                 entitlements=device_entitlements,
             )
@@ -1493,6 +1575,7 @@ class CommercialAndLicensingService:
 
             target_license.signed_payload = payload_json
             target_license.signature = signature_b64
+            target_license.lease_sequence = next_lease_seq
             target_license.expires_at = new_expires_at
             target_license.status = LicenseStatus.ACTIVE
 
@@ -1934,6 +2017,7 @@ class CommercialAndLicensingService:
     async def deactivate_device_sync(
         db: AsyncSession,
         device_id: uuid.UUID,
+        actor_user_id: uuid.UUID | None = None,
     ) -> dict:
         """
         Deactivates POS cloud sync for a registered device via VEX IAM.
@@ -1947,6 +2031,12 @@ class CommercialAndLicensingService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Device '{device_id}' not found.",
             )
+        if actor_user_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required.",
+            )
+        await CommercialAndLicensingService._require_org_admin(db, device.organization_id, actor_user_id)
 
         device.sync_enabled = False
         await db.commit()
@@ -1962,6 +2052,7 @@ class CommercialAndLicensingService:
         db: AsyncSession,
         device_id: uuid.UUID,
         menu_mode: str,
+        actor_user_id: uuid.UUID | None = None,
     ) -> dict:
         """
         Authoritatively configures the menu management mode (LOCAL or CLOUD) for a POS terminal device.
@@ -1981,6 +2072,12 @@ class CommercialAndLicensingService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Device '{device_id}' not found.",
             )
+        if actor_user_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required.",
+            )
+        await CommercialAndLicensingService._require_org_admin(db, device.organization_id, actor_user_id)
 
         # Fetch location if bound to evaluate location POS policy
         loc = None
@@ -2087,6 +2184,10 @@ class CommercialAndLicensingService:
         operation: str,
         reason: str | None,
         authorize_installation_replacement: bool,
+        hardware_fingerprint: str | None = None,
+        new_installation_id: str | None = None,
+        database_id: str | None = None,
+        operation_id: str | None = None,
     ) -> dict:
         from app.domains.licensing.models import DeviceCredential, CredentialStatus, TerminalSecurityAudit
 
@@ -2097,7 +2198,56 @@ class CommercialAndLicensingService:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found.")
 
         await cls._require_org_admin(db, device.organization_id, actor_user_id)
+        if device.status in (DeviceStatus.REVOKED, DeviceStatus.DECOMMISSIONED):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Revoked or decommissioned device cannot be recovered or rotated.",
+            )
         raw_pub, key_fp = cls._validate_ed25519_key(new_public_key)
+
+        # Idempotent retry support when operation_id was already committed with the same new_public_key
+        if operation_id:
+            prev_audit = (
+                await db.execute(
+                    select(TerminalSecurityAudit).where(
+                        and_(
+                            TerminalSecurityAudit.device_id == device.id,
+                            TerminalSecurityAudit.operation_id == operation_id,
+                            TerminalSecurityAudit.operation == operation,
+                        )
+                    )
+                )
+            ).scalar_one_or_none()
+            if prev_audit and prev_audit.new_credential_id:
+                existing_new_cred = (
+                    await db.execute(
+                        select(DeviceCredential).where(DeviceCredential.id == prev_audit.new_credential_id)
+                    )
+                ).scalar_one_or_none()
+                if existing_new_cred and existing_new_cred.key_fingerprint == key_fp:
+                    active_inst = (
+                        await db.execute(
+                            select(TerminalInstallation).where(
+                                and_(
+                                    TerminalInstallation.device_id == device.id,
+                                    TerminalInstallation.status == InstallationStatus.ACTIVE,
+                                )
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    return {
+                        "device_id": device.id,
+                        "terminal_id": device.terminal_id or device.fingerprint,
+                        "credential_id": existing_new_cred.id,
+                        "credential_version": existing_new_cred.credential_version,
+                        "key_fingerprint": existing_new_cred.key_fingerprint,
+                        "credential_status": existing_new_cred.status.value,
+                        "device_status": device.status.value,
+                        "installation_replacement_authorized": authorize_installation_replacement,
+                        "installation_id": str(active_inst.installation_id) if active_inst else None,
+                        "producer_epoch": active_inst.current_epoch if active_inst else None,
+                        "audit_id": prev_audit.id,
+                    }
 
         chal = (
             await db.execute(
@@ -2153,9 +2303,87 @@ class CommercialAndLicensingService:
             active_cred.revoked_at = now_utc
             await db.flush()
 
+        # Optional atomic installation fencing & producer_epoch allocation during recovery
+        resolved_inst_uuid = None
+        allocated_epoch = None
+        if authorize_installation_replacement and new_installation_id:
+            try:
+                resolved_inst_uuid = uuid.UUID(str(new_installation_id))
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid new_installation_id UUID: {exc}",
+                )
+            parsed_db_uuid = None
+            if database_id:
+                try:
+                    parsed_db_uuid = uuid.UUID(str(database_id))
+                except ValueError:
+                    parsed_db_uuid = None
+
+            prior_insts = (
+                await db.execute(
+                    select(TerminalInstallation)
+                    .where(
+                        TerminalInstallation.device_id == device.id,
+                        TerminalInstallation.status == InstallationStatus.ACTIVE,
+                    )
+                    .with_for_update()
+                )
+            ).scalars().all()
+            for inst in prior_insts:
+                inst.status = InstallationStatus.SUPERSEDED
+                inst.fenced_at = now_utc
+                inst.fenced_reason = reason or "TERMINAL_RECOVERY"
+
+            prior_epochs = (
+                await db.execute(
+                    select(ProducerEpoch)
+                    .where(ProducerEpoch.device_id == device.id, ProducerEpoch.is_active == True)
+                    .with_for_update()
+                )
+            ).scalars().all()
+            for ep in prior_epochs:
+                ep.is_active = False
+                ep.fenced_at = now_utc
+
+            max_epoch = (
+                await db.execute(
+                    select(func.coalesce(func.max(ProducerEpoch.epoch), 0)).where(
+                        ProducerEpoch.device_id == device.id
+                    )
+                )
+            ).scalar() or 0
+            allocated_epoch = int(max_epoch) + 1
+
+            new_inst = TerminalInstallation(
+                organization_id=device.organization_id,
+                device_id=device.id,
+                terminal_id=device.terminal_id or device.fingerprint,
+                installation_id=resolved_inst_uuid,
+                database_id=parsed_db_uuid,
+                status=InstallationStatus.ACTIVE,
+                current_epoch=allocated_epoch,
+                created_at=now_utc,
+            )
+            db.add(new_inst)
+            await db.flush()
+
+            new_ep = ProducerEpoch(
+                organization_id=device.organization_id,
+                device_id=device.id,
+                installation_id=resolved_inst_uuid,
+                epoch=allocated_epoch,
+                is_active=True,
+                allocated_at=now_utc,
+            )
+            db.add(new_ep)
+            await db.flush()
+
         next_ver = await cls.allocate_next_credential_version(db, device.id)
         new_cred = DeviceCredential(
             device_id=device.id,
+            installation_id=resolved_inst_uuid,
             public_key=new_public_key.strip(),
             key_fingerprint=key_fp,
             credential_version=next_ver,
@@ -2165,12 +2393,13 @@ class CommercialAndLicensingService:
         db.add(new_cred)
         await db.flush()
 
-        # Keep legacy Device.public_key synchronized; never reactivate a suspended/revoked device
+        # Keep legacy Device.public_key synchronized
         device.public_key = new_public_key.strip()
 
         audit = TerminalSecurityAudit(
             organization_id=device.organization_id,
             device_id=device.id,
+            installation_id=resolved_inst_uuid,
             terminal_id=device.terminal_id or device.fingerprint,
             action=f"CREDENTIAL_{operation}",
             operation=operation,
@@ -2180,6 +2409,7 @@ class CommercialAndLicensingService:
             previous_status=device.status.value,
             new_status=device.status.value,
             reason=reason,
+            operation_id=operation_id,
             installation_replacement_authorized=authorize_installation_replacement,
             created_at=now_utc,
         )
@@ -2195,6 +2425,8 @@ class CommercialAndLicensingService:
             "credential_status": new_cred.status.value,
             "device_status": device.status.value,
             "installation_replacement_authorized": authorize_installation_replacement,
+            "installation_id": str(resolved_inst_uuid) if resolved_inst_uuid else None,
+            "producer_epoch": allocated_epoch,
             "audit_id": audit.id,
         }
 
@@ -2208,6 +2440,7 @@ class CommercialAndLicensingService:
         challenge_id: str,
         signature_b64: str,
         reason: str | None = None,
+        operation_id: str | None = None,
     ) -> dict:
         return await cls._replace_terminal_credential(
             db=db,
@@ -2219,6 +2452,7 @@ class CommercialAndLicensingService:
             operation="ROTATE",
             reason=reason,
             authorize_installation_replacement=False,
+            operation_id=operation_id,
         )
 
     @classmethod
@@ -2231,6 +2465,10 @@ class CommercialAndLicensingService:
         challenge_id: str,
         signature_b64: str,
         reason: str | None = None,
+        hardware_fingerprint: str | None = None,
+        new_installation_id: str | None = None,
+        database_id: str | None = None,
+        operation_id: str | None = None,
     ) -> dict:
         return await cls._replace_terminal_credential(
             db=db,
@@ -2242,6 +2480,10 @@ class CommercialAndLicensingService:
             operation="RECOVER",
             reason=reason,
             authorize_installation_replacement=True,
+            hardware_fingerprint=hardware_fingerprint,
+            new_installation_id=new_installation_id,
+            database_id=database_id,
+            operation_id=operation_id,
         )
 
     @classmethod
@@ -2630,6 +2872,27 @@ class CommercialAndLicensingService:
         if active_cred:
             active_cred.status = CredentialStatus.REVOKED
             active_cred.revoked_at = now_utc
+
+        # Revoke all active device licenses and release seat allocations atomically (V4)
+        stmt_lics = (
+            select(DeviceLicense)
+            .options(selectinload(DeviceLicense.allocations))
+            .where(
+                and_(
+                    DeviceLicense.device_id == device.id,
+                    DeviceLicense.status == LicenseStatus.ACTIVE,
+                )
+            )
+        )
+        res_lics = await db.execute(stmt_lics)
+        for lic in res_lics.scalars().all():
+            lic.status = LicenseStatus.REVOKED
+            lic.revoked_at = now_utc
+            for alloc in lic.allocations:
+                if alloc.allocation_status == AllocationStatus.ACTIVE:
+                    alloc.allocation_status = AllocationStatus.RELEASED
+                    alloc.released_at = now_utc
+                    alloc.release_reason = AllocationReleaseReason.DEVICE_REVOKED
 
         audit = TerminalSecurityAudit(
             organization_id=device.organization_id,

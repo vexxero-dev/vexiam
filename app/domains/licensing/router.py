@@ -526,13 +526,14 @@ async def activate_device_sync(
 )
 async def deactivate_device_sync(
     device_id: uuid.UUID,
+    current_user: User = Depends(require_verified_user),
     db: AsyncSession = Depends(get_db),
 ):
     """
     Authoritative IAM step to disable cloud synchronization for a registered terminal device.
     """
     return await CommercialAndLicensingService.deactivate_device_sync(
-        db, device_id
+        db, device_id, actor_user_id=current_user.id
     )
 
 
@@ -544,13 +545,14 @@ async def deactivate_device_sync(
 async def set_device_menu_mode(
     device_id: uuid.UUID,
     mode: str = Query(..., description="Target menu mode: 'LOCAL' or 'CLOUD'"),
+    current_user: User = Depends(require_verified_user),
     db: AsyncSession = Depends(get_db),
 ):
     """
     Authoritative IAM PDP endpoint to configure whether a terminal manages menus locally or acts as a cloud replica.
     """
     return await CommercialAndLicensingService.set_device_menu_mode(
-        db, device_id, mode
+        db, device_id, mode, actor_user_id=current_user.id
     )
 
 
@@ -563,7 +565,7 @@ async def set_device_menu_mode(
 async def create_bound_device_challenge(
     device_id: uuid.UUID,
     req: BoundChallengeRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
     db: AsyncSession = Depends(get_db),
 ):
     return await CommercialAndLicensingService.create_bound_device_challenge(
@@ -583,7 +585,7 @@ async def create_bound_device_challenge(
 async def rotate_terminal_credential(
     device_id: uuid.UUID,
     req: CredentialReplaceRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
     db: AsyncSession = Depends(get_db),
 ):
     return await CommercialAndLicensingService.rotate_terminal_credential(
@@ -594,6 +596,7 @@ async def rotate_terminal_credential(
         challenge_id=req.challenge_id,
         signature_b64=req.signature_b64,
         reason=req.reason,
+        operation_id=req.operation_id,
     )
 
 
@@ -605,7 +608,7 @@ async def rotate_terminal_credential(
 async def recover_terminal_identity(
     device_id: uuid.UUID,
     req: CredentialReplaceRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
     db: AsyncSession = Depends(get_db),
 ):
     return await CommercialAndLicensingService.recover_terminal_identity(
@@ -616,6 +619,10 @@ async def recover_terminal_identity(
         challenge_id=req.challenge_id,
         signature_b64=req.signature_b64,
         reason=req.reason,
+        hardware_fingerprint=req.hardware_fingerprint,
+        new_installation_id=req.new_installation_id,
+        database_id=req.database_id,
+        operation_id=req.operation_id,
     )
 
 
@@ -628,7 +635,7 @@ async def revoke_terminal_credential(
     device_id: uuid.UUID,
     credential_id: uuid.UUID,
     req: RevokeActionRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
     db: AsyncSession = Depends(get_db),
 ):
     return await CommercialAndLicensingService.revoke_terminal_credential(
@@ -643,12 +650,12 @@ async def revoke_terminal_credential(
 @router.post(
     "/devices/{device_id}/revoke-terminal",
     response_model=CredentialLifecycleResponse,
-    summary="Revoke a logical terminal and its active credential",
+    summary="Revoke a logical terminal, its active credential, and its active license seats",
 )
 async def revoke_terminal(
     device_id: uuid.UUID,
     req: RevokeActionRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
     db: AsyncSession = Depends(get_db),
 ):
     return await CommercialAndLicensingService.revoke_terminal(

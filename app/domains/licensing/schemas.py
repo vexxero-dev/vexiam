@@ -113,6 +113,7 @@ class HeartbeatPayload(BaseModel):
     installation_id: Optional[str] = None
     credential_id: Optional[str] = None
     producer_epoch: Optional[int] = None
+    hardware_fingerprint: Optional[str] = None
 
 
 class MachineHeartbeatRequest(BaseModel):
@@ -126,6 +127,8 @@ class DeviceRegisterRequest(BaseModel):
     terminal_id: Optional[str] = Field(None, min_length=4, max_length=128, description="Optional decoupled logical terminal identifier")
     name: str = Field(..., min_length=2, max_length=100)
     fingerprint: str = Field(..., min_length=8, max_length=128)
+    hardware_fingerprint: Optional[str] = Field(None, min_length=8, max_length=128, description="Optional physical hardware matching signal (non-auth)")
+    installation_id: Optional[str] = Field(None, max_length=64, description="Optional local installation UUID")
     public_key: str = Field(..., min_length=10, description="Device's Ed25519 public key (Base64)")
     challenge_id: Optional[str] = Field(None, description="One-time challenge ID from /devices/challenge")
     signature_b64: Optional[str] = Field(None, description="Ed25519 signature over canonical challenge payload")
@@ -203,6 +206,7 @@ class DeviceResponse(BaseModel):
     location_id: Optional[uuid.UUID] = None
     name: str
     fingerprint: str
+    hardware_fingerprint: Optional[str] = None
     status: DeviceStatus
     sync_enabled: bool = False
     menu_mode: Optional[str] = None  # Explicit terminal configuration (or None if inheriting location default)
@@ -221,6 +225,7 @@ class LicenseIssueRequest(BaseModel):
     application_id: Optional[str] = None  # Accepts UUID string or application code (e.g., 'VEX-POS' / 'vexxero-pos')
     installation_id: Optional[str] = None  # Persistent software installation identifier
     client_code: Optional[str] = None  # Authorized client code (e.g. 'VEX-POS-WINDOWS')
+    is_recovery: bool = False  # When True, refuses to restore revoked/expired licenses or allocate a new seat
 
 
 
@@ -384,13 +389,18 @@ class LicenseResponse(BaseModel):
 
 class OfflineLicensePayload(BaseModel):
     license_id: str
+    lease_id: Optional[str] = None
     device_id: str
+    terminal_id: Optional[str] = None
     installation_id: Optional[str] = None
+    device_public_key_hash: Optional[str] = None
     organization_id: str
+    subscription_id: Optional[str] = None
     organization_name: Optional[str] = None
     application_code: str
     product_name: Optional[str] = None
     fingerprint: str
+    lease_sequence: Optional[int] = None
     issued_at: int
     expires_at: int
     offline_grace_until: Optional[int] = None
@@ -417,6 +427,10 @@ class CredentialReplaceRequest(BaseModel):
     challenge_id: str = Field(..., min_length=8)
     signature_b64: str = Field(..., min_length=10)
     reason: Optional[str] = Field(None, max_length=256)
+    hardware_fingerprint: Optional[str] = Field(None, max_length=128)
+    new_installation_id: Optional[str] = Field(None, max_length=64)
+    database_id: Optional[str] = Field(None, max_length=64)
+    operation_id: Optional[str] = Field(None, max_length=64)
 
 
 class RevokeActionRequest(BaseModel):
@@ -432,4 +446,6 @@ class CredentialLifecycleResponse(BaseModel):
     credential_status: Optional[str] = None
     device_status: str
     installation_replacement_authorized: bool = False
+    installation_id: Optional[str] = None
+    producer_epoch: Optional[int] = None
     audit_id: uuid.UUID

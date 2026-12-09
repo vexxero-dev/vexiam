@@ -1,8 +1,9 @@
 import uuid
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
-from app.core.dependencies import get_current_user, require_platform_admin
+from app.core.dependencies import get_current_user, require_platform_admin, require_verified_user
 from app.domains.identity.models import User
 from app.domains.applications.schemas import (
     ApplicationCreateRequest,
@@ -197,8 +198,31 @@ async def list_application_clients(
 )
 async def register_application_installation(
     req: ApplicationInstallationCreateRequest,
+    current_user: User = Depends(require_verified_user),
     db: AsyncSession = Depends(get_db),
 ):
+    from app.domains.licensing.models import Device
+    from app.domains.organizations.models import OrganizationMember, OrganizationRole
+
+    dev = (await db.execute(select(Device).where(Device.id == req.device_id))).scalar_one_or_none()
+    if not dev:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found.")
+    member = (
+        await db.execute(
+            select(OrganizationMember).where(
+                and_(
+                    OrganizationMember.organization_id == dev.organization_id,
+                    OrganizationMember.user_id == current_user.id,
+                )
+            )
+        )
+    ).scalar_one_or_none()
+    if not member or member.role not in (OrganizationRole.OWNER, OrganizationRole.ADMIN):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only organization owners and administrators can register application installations.",
+        )
+
     return await ApplicationService.register_installation(
         db,
         application_id=req.application_id,
