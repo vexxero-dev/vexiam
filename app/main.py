@@ -37,11 +37,17 @@ async def lifespan(app: FastAPI):
         await conn.execute(text("ALTER TABLE device_licenses ADD COLUMN IF NOT EXISTS current_subscription_id UUID NULL;"))
         await conn.execute(text("ALTER TABLE device_licenses ADD COLUMN IF NOT EXISTS installation_id UUID NULL;"))
         await conn.execute(text("ALTER TABLE device_licenses ADD COLUMN IF NOT EXISTS organization_id UUID NULL;"))
+        await conn.execute(text("ALTER TABLE device_licenses ADD COLUMN IF NOT EXISTS lease_sequence INTEGER NOT NULL DEFAULT 1;"))
         await conn.execute(text("ALTER TABLE device_licenses ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMP WITH TIME ZONE NULL;"))
         await conn.execute(text("ALTER TABLE device_licenses ADD COLUMN IF NOT EXISTS created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW();"))
         await conn.execute(text("ALTER TABLE device_licenses ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW();"))
 
+        # Terminal security audit columns
+        await conn.execute(text("ALTER TABLE terminal_security_audits ADD COLUMN IF NOT EXISTS installation_id UUID NULL;"))
+        await conn.execute(text("ALTER TABLE terminal_security_audits ADD COLUMN IF NOT EXISTS operation_id VARCHAR(64) NULL;"))
+
         # Devices table columns
+        await conn.execute(text("ALTER TABLE devices ADD COLUMN IF NOT EXISTS terminal_id VARCHAR(128) NULL;"))
         await conn.execute(text("ALTER TABLE devices ADD COLUMN IF NOT EXISTS sync_enabled BOOLEAN NOT NULL DEFAULT FALSE;"))
         await conn.execute(text("ALTER TABLE devices ADD COLUMN IF NOT EXISTS menu_mode VARCHAR(16) NULL;"))
         # Allow menu_mode column in devices to be nullable
